@@ -1,0 +1,12 @@
+Package {
+    name: "escali_game"
+    version: "0.1.0"
+    entry: "escali_game.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "gpu", source: .Blood },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+}

@@ -1,0 +1,550 @@
+namespace escali_game
+
+// Game constants
+const FLOOR_WIDTH: u16 = 40
+const FLOOR_HEIGHT: u16 = 20
+const NUM_FLOORS: u8 = 2
+const NUM_KEYS: u8 = 3
+const MAX_STAMINA: f32 = 100.0
+const STAMINA_DRAIN: f32 = 15.0
+const STAMINA_REGEN: f32 = 8.0
+const FLASHLIGHT_RANGE: i16 = 5
+const ENEMY_BASE_SPEED: u64 = 800_000_000
+const ENEMY_SPEED_INCREASE_INTERVAL: u64 = 15_000_000_000
+const ENEMY_SPEED_MULTIPLIER: f32 = 1.25
+
+// Cell types
+@derive(std.Eq, std.Show)
+enum CellType {
+    Empty,
+    Wall,
+    Key,
+    Exit,
+}
+
+// Position
+@derive(std.Eq, std.Show, std.Copy)
+struct Position {
+    x: i16,
+    y: i16,
+    floor: u8,
+}
+
+fn Position.new(x: i16, y: i16, floor: u8) -> Position {
+    Position { x, y, floor }
+}
+
+fn Position.distance(a: Position, b: Position) -> f32 {
+    let dx = (a.x - b.x).to_f32()
+    let dy = (a.y - b.y).to_f32()
+    let df = (a.floor.to_f32() - b.floor.to_f32()) * 10.0
+    (dx * dx + dy * dy + df * df).sqrt()
+}
+
+// Player
+@derive(std.Eq, std.Show)
+struct Player {
+    pos: Position,
+    stamina: f32,
+    is_sprinting: bool,
+    flashlight_on: bool,
+    keys_collected: u8,
+    has_won: bool,
+    is_dead: bool,
+}
+
+fn Player.new(start_pos: Position) -> Player {
+    Player {
+        pos: start_pos,
+        stamina: MAX_STAMINA,
+        is_sprinting: false,
+        flashlight_on: false,
+        keys_collected: 0,
+        has_won: false,
+        is_dead: false,
+    }
+}
+
+// Enemy
+@derive(std.Eq, std.Show)
+struct Enemy {
+    pos: Position,
+    speed_ns: u64,
+    last_move_ns: u64,
+    alert_level: u8,
+    last_known_player_pos: Option<Position>,
+}
+
+fn Enemy.new(start_pos: Position) -> Enemy {
+    Enemy {
+        pos: start_pos,
+        speed_ns: ENEMY_BASE_SPEED,
+        last_move_ns: 0,
+        alert_level: 0,
+        last_known_player_pos: .None,
+    }
+}
+
+// Key
+@derive(std.Eq, std.Show)
+struct Key {
+    pos: Position,
+    collected: bool,
+}
+
+// FloorMap
+@derive(std.Eq, std.Show)
+struct FloorMap {
+    width: u16,
+    height: u16,
+    cells: Vec<CellType>,
+}
+
+fn FloorMap.new(width: u16, height: u16) -> FloorMap {
+    let cells = Vec.with_capacity<CellType>((width * height).to_u64())
+    for _ in 0..(width * height).to_u64() {
+        cells.push(CellType.Empty)
+    }
+    FloorMap { width, height, cells }
+}
+
+fn FloorMap.get(map: FloorMap, x: i16, y: i16) -> CellType {
+    if x < 0 || y < 0 || x >= map.width.to_i16() || y >= map.height.to_i16() {
+        CellType.Wall
+    } else {
+        let idx = (y.to_u16() * map.width + x.to_u16()).to_u64()
+        map.cells.get_cloned(idx) ?? CellType.Empty
+    }
+}
+
+fn FloorMap.set(mut map: FloorMap, x: i16, y: i16, cell: CellType) {
+    if x >= 0 && y >= 0 && x < map.width.to_i16() && y < map.height.to_i16() {
+        let idx = (y.to_u16() * map.width + x.to_u16()).to_u64()
+        map.cells[idx] = cell
+    }
+}
+
+fn FloorMap.is_walkable(map: FloorMap, x: i16, y: i16) -> bool {
+    let cell = FloorMap.get(map, x, y)
+    cell != CellType.Wall
+}
+
+// GameState
+@derive(std.Eq, std.Show)
+struct GameState {
+    floors: [FloorMap; 2],
+    player: Player,
+    enemy: Enemy,
+    keys: Vec<Key>,
+    exit_pos: Position,
+    current_time_ns: u64,
+    game_over: bool,
+    win: bool,
+    message: str,
+    show_help: bool,
+}
+
+fn GameState.new() -> GameState {
+    let floor1 = FloorMap.new(FLOOR_WIDTH, FLOOR_HEIGHT)
+    let floor2 = FloorMap.new(FLOOR_WIDTH, FLOOR_HEIGHT)
+    
+    generate_floor_walls(floor1, 1)
+    generate_floor_walls(floor2, 2)
+    
+    let stairs_x = (FLOOR_WIDTH / 2).to_i16()
+    let stairs_y = (FLOOR_HEIGHT / 2).to_i16()
+    FloorMap.set(floor1, stairs_x, stairs_y, CellType.Empty)
+    FloorMap.set(floor2, stairs_x, stairs_y, CellType.Empty)
+    
+    let player_start = Position.new(2, (FLOOR_HEIGHT - 3).to_i16(), 0)
+    let enemy_start = Position.new((FLOOR_WIDTH - 3).to_i16(), 2, 1)
+    
+    let exit_pos = Position.new(2, 2, 1)
+    FloorMap.set(floor2, exit_pos.x, exit_pos.y, CellType.Exit)
+    
+    let keys = Vec.new<Key>()
+    let rng = std.rand.seeded(0xDEADBEEFCAFEBABE)
+    for i in 0..NUM_KEYS {
+        let (key_pos, new_rng) = find_random_empty_spot(rng, if i < 2 { 0 } else { 1 }, floor1, floor2)
+        rng = new_rng
+        keys.push(Key { pos: key_pos, collected: false })
+        let floor_idx = key_pos.floor
+        if floor_idx == 0 {
+            FloorMap.set(floor1, key_pos.x, key_pos.y, CellType.Key)
+        } else {
+            FloorMap.set(floor2, key_pos.x, key_pos.y, CellType.Key)
+        }
+    }
+    
+    GameState {
+        floors: [floor1, floor2],
+        player: Player.new(player_start),
+        enemy: Enemy.new(enemy_start),
+        keys,
+        exit_pos,
+        current_time_ns: 0,
+        game_over: false,
+        win: false,
+        message: "Collect 3 keys to unlock the exit and escape!",
+        show_help: false,
+    }
+}
+
+fn generate_floor_walls(mut floor: FloorMap, floor_num: u8) {
+    for x in 0..floor.width.to_i16() {
+        FloorMap.set(mut floor, x, 0, CellType.Wall)
+        FloorMap.set(mut floor, x, floor.height.to_i16() - 1, CellType.Wall)
+    }
+    for y in 0..floor.height.to_i16() {
+        FloorMap.set(mut floor, 0, y, CellType.Wall)
+        FloorMap.set(mut floor, floor.width.to_i16() - 1, y, CellType.Wall)
+    }
+    
+    let rng = std.rand.seeded(0x12345678 + floor_num.to_u64())
+    for _ in 0..((floor.width * floor.height / 8).to_u64()) {
+        let x = (rng.below((floor.width - 2).to_u64()) + 1).to_i16()
+        let y = (rng.below((floor.height - 2).to_u64()) + 1).to_i16()
+        let stairs_x = (FLOOR_WIDTH / 2).to_i16()
+        let stairs_y = (FLOOR_HEIGHT / 2).to_i16()
+        if (x - stairs_x).abs() > 3 || (y - stairs_y).abs() > 3 {
+            FloorMap.set(mut floor, x, y, CellType.Wall)
+        }
+    }
+}
+
+fn find_random_empty_spot(rng: std.rand.Rng, floor_idx: u8, floor1: FloorMap, floor2: FloorMap) -> (Position, std.rand.Rng) {
+    let floor = if floor_idx == 0 { floor1 } else { floor2 }
+    let rng = rng
+    loop {
+        let x = (rng.below((floor.width - 2).to_u64()) + 1).to_i16()
+        let y = (rng.below((floor.height - 2).to_u64()) + 1).to_i16()
+        if FloorMap.is_walkable(floor, x, y) {
+            let player_start = Position.new(2, (FLOOR_HEIGHT - 3).to_i16(), 0)
+            let enemy_start = Position.new((FLOOR_WIDTH - 3).to_i16(), 2, 1)
+            let pos = Position.new(x, y, floor_idx)
+            if Position.distance(pos, player_start) > 8.0 && Position.distance(pos, enemy_start) > 8.0 {
+                return (pos, rng)
+            }
+        }
+    }
+}
+
+// Game logic
+fn GameState.update_player(mut state: GameState, dx: i16, dy: i16, is_sprint: bool) -> GameState {
+    if state.game_over {
+        return state
+    }
+    
+    let new_x = state.player.pos.x + dx
+    let new_y = state.player.pos.y + dy
+    let current_floor = state.player.pos.floor
+    
+    let floor = state.floors[current_floor]
+    if !FloorMap.is_walkable(floor, new_x, new_y) {
+        let stairs_x = (FLOOR_WIDTH / 2).to_i16()
+        let stairs_y = (FLOOR_HEIGHT / 2).to_i16()
+        if new_x == stairs_x && new_y == stairs_y {
+            let new_floor = if current_floor == 0 { 1 } else { 0 }
+            state.player.pos = Position.new(new_x, new_y, new_floor)
+            state.message = if new_floor == 1 { "Floor 2 - Find the exit!" } else { "Floor 1" }
+        }
+        return state
+    }
+    
+    for i in 0..state.keys.len() {
+        let key = state.keys.get_cloned(i) ?? continue
+        if !key.collected && key.pos.x == new_x && key.pos.y == new_y && key.pos.floor == current_floor {
+            state.keys[i].collected = true
+            state.player.keys_collected += 1
+            state.message = "Key collected! Remaining: " + (NUM_KEYS - state.player.keys_collected).to_str()
+            if current_floor == 0 {
+                FloorMap.set(mut state.floors[0], new_x, new_y, CellType.Empty)
+            } else {
+                FloorMap.set(mut state.floors[1], new_x, new_y, CellType.Empty)
+            }
+        }
+    }
+    
+    if new_x == state.exit_pos.x && new_y == state.exit_pos.y && current_floor == state.exit_pos.floor {
+        if state.player.keys_collected >= NUM_KEYS {
+            state.player.has_won = true
+            state.game_over = true
+            state.win = true
+            state.message = "YOU WIN! Escaped from Ali!"
+            return state
+        } else {
+            state.message = "Door locked! Need " + (NUM_KEYS - state.player.keys_collected).to_str() + " more keys"
+        }
+    }
+    
+    let move_cost = if is_sprint { STAMINA_DRAIN * 0.5 } else { 0.0 }
+    if is_sprint && state.player.stamina > 0.0 {
+        state.player.is_sprinting = true
+        state.player.stamina = (state.player.stamina - move_cost).max(0.0)
+    } else {
+        state.player.is_sprinting = false
+        state.player.stamina = (state.player.stamina + STAMINA_REGEN * 0.1).min(MAX_STAMINA)
+    }
+    
+    state.player.pos = Position.new(new_x, new_y, current_floor)
+    
+    if state.player.pos.x == state.enemy.pos.x 
+        && state.player.pos.y == state.enemy.pos.y 
+        && state.player.pos.floor == state.enemy.pos.floor {
+        state.player.is_dead = true
+        state.game_over = true
+        state.win = false
+        state.message = "Ali caught you! Game Over!"
+    }
+    
+    state
+}
+
+fn GameState.update_enemy(mut state: GameState, dt_ns: u64) -> GameState {
+    if state.game_over {
+        return state
+    }
+    
+    state.current_time_ns += dt_ns
+    
+    let speed_increases = state.current_time_ns / ENEMY_SPEED_INCREASE_INTERVAL
+    let speed = ENEMY_BASE_SPEED.to_f32()
+    for _ in 0..speed_increases.to_u8() {
+        speed = speed / ENEMY_SPEED_MULTIPLIER
+    }
+    state.enemy.speed_ns = speed.to_u64()
+    
+    state.enemy.last_move_ns += dt_ns
+    if state.enemy.last_move_ns < state.enemy.speed_ns {
+        return state
+    }
+    state.enemy.last_move_ns = 0
+    
+    let player_pos = state.player.pos
+    let enemy_pos = state.enemy.pos
+    let dist = Position.distance(enemy_pos, player_pos)
+    
+    if enemy_pos.floor == player_pos.floor && dist < 15.0 {
+        state.enemy.alert_level = 2
+        state.enemy.last_known_player_pos = .Some(player_pos)
+    } else if state.enemy.alert_level > 0 {
+        state.enemy.alert_level = state.enemy.alert_level - 1
+    }
+    
+    let target = if state.enemy.alert_level == 2 {
+        player_pos
+    } else if state.enemy.last_known_player_pos is .Some(p) {
+        p
+    } else {
+        let rng = std.rand.seeded(state.current_time_ns ^ 0xFEEDFACE)
+        let dx = (rng.range_i32(-1, 2)).to_i16()
+        let dy = (rng.range_i32(-1, 2)).to_i16()
+        Position.new(enemy_pos.x + dx, enemy_pos.y + dy, enemy_pos.floor)
+    }
+    
+    let floor = state.floors[enemy_pos.floor]
+    let dx = if player_pos.x > enemy_pos.x { 1 } else if player_pos.x < enemy_pos.x { -1 } else { 0 }
+    let dy = if player_pos.y > enemy_pos.y { 1 } else if player_pos.y < enemy_pos.y { -1 } else { 0 }
+    
+    let new_ex = enemy_pos.x + dx
+    let new_ey = enemy_pos.y + dy
+    
+    if FloorMap.is_walkable(floor, new_ex, new_ey) {
+        state.enemy.pos = Position.new(new_ex, new_ey, enemy_pos.floor)
+    } else if FloorMap.is_walkable(floor, enemy_pos.x + dx, enemy_pos.y) {
+        state.enemy.pos = Position.new(enemy_pos.x + dx, enemy_pos.y, enemy_pos.floor)
+    } else if FloorMap.is_walkable(floor, enemy_pos.x, enemy_pos.y + dy) {
+        state.enemy.pos = Position.new(enemy_pos.x, enemy_pos.y + dy, enemy_pos.floor)
+    }
+    
+    if state.enemy.pos.x == state.player.pos.x 
+        && state.enemy.pos.y == state.player.pos.y 
+        && state.enemy.pos.floor == state.player.pos.floor {
+        state.player.is_dead = true
+        state.game_over = true
+        state.win = false
+        state.message = "Ali caught you! Game Over!"
+    }
+    
+    state
+}
+
+fn GameState.toggle_flashlight(mut state: GameState) -> GameState {
+    state.player.flashlight_on = !state.player.flashlight_on
+    state.message = if state.player.flashlight_on { "Flashlight ON" } else { "Flashlight OFF" }
+    state
+}
+
+fn GameState.toggle_help(mut state: GameState) -> GameState {
+    state.show_help = !state.show_help
+    state
+}
+
+fn GameState.restart() -> GameState {
+    GameState.new()
+}
+
+// Main
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let state = GameState.new()
+    print_game(state)
+    
+    loop {
+        if state.game_over {
+            print_game_over(state)
+            std.sys.Stdio.write_out("\nPress R to restart or Q to quit: ")?;
+            let input = std.sys.Stdio.read_in(std.bytes.Bytes.new())?.to_str()?
+            if input.starts_with("r") || input.starts_with("R") {
+                state = GameState.restart()
+                print_game(state)
+            } else {
+                break
+            }
+        } else {
+            std.sys.Stdio.write_out("\nMove (wasd), Sprint (WASD), Flashlight (f), Help (h), Quit (q): ")?;
+            let input = std.sys.Stdio.read_in(std.bytes.Bytes.new())?.to_str()?
+            
+            if input.starts_with("q") || input.starts_with("Q") {
+                break
+            } else if input.starts_with("r") || input.starts_with("R") {
+                state = GameState.restart()
+            } else if input.starts_with("f") || input.starts_with("F") {
+                state = GameState.toggle_flashlight(mut state)
+            } else if input.starts_with("h") || input.starts_with("H") {
+                state = GameState.toggle_help(mut state)
+            } else if input.starts_with("w") {
+                state = GameState.update_player(mut state, 0, -1, false)
+            } else if input.starts_with("W") {
+                state = GameState.update_player(mut state, 0, -1, true)
+            } else if input.starts_with("s") {
+                state = GameState.update_player(mut state, 0, 1, false)
+            } else if input.starts_with("S") {
+                state = GameState.update_player(mut state, 0, 1, true)
+            } else if input.starts_with("a") {
+                state = GameState.update_player(mut state, -1, 0, false)
+            } else if input.starts_with("A") {
+                state = GameState.update_player(mut state, -1, 0, true)
+            } else if input.starts_with("d") {
+                state = GameState.update_player(mut state, 1, 0, false)
+            } else if input.starts_with("D") {
+                state = GameState.update_player(mut state, 1, 0, true)
+            }
+            
+            state = GameState.update_enemy(mut state, 1_000_000_000)
+            
+            print_game(state)
+        }
+    }
+    
+    std.sys.Stdio.write_out("\nThanks for playing!")?
+}
+
+fn print_game(state: GameState) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("\x1b[2J\x1b[H")?
+    
+    let floor_idx = state.player.pos.floor
+    let floor = state.floors[floor_idx]
+    let px = state.player.pos.x
+    let py = state.player.pos.y
+    let ex = state.enemy.pos.x
+    let ey = state.enemy.pos.y
+    let efloor = state.enemy.pos.floor
+    
+    let view_w = 40
+    let view_h = 20
+    let half_w = view_w / 2
+    let half_h = view_h / 2
+    
+    let start_x = (px - half_w).max(0).min(floor.width.to_i16() - view_w)
+    let start_y = (py - half_h).max(0).min(floor.height.to_i16() - view_h)
+    
+    let flashlight_on = state.player.flashlight_on
+    let flash_range = FLASHLIGHT_RANGE
+    
+    std.sys.Stdio.write_out("=== Escape from Ali ===\n")?
+    std.sys.Stdio.write_out("Floor: " + (floor_idx + 1).to_str() + " | Keys: " + state.player.keys_collected.to_str() + " / " + NUM_KEYS.to_str() + "\n")?
+    std.sys.Stdio.write_out("Stamina: " + (state.player.stamina.to_u16()).to_str() + "% | " + (if state.player.flashlight_on { "Flashlight: ON" } else { "Flashlight: OFF" }) + "\n")?
+    std.sys.Stdio.write_out("Ali Status: " + match state.enemy.alert_level { 2 => "CHASING!", 1 => "Suspicious", _ => "Safe" } + "\n")?
+    std.sys.Stdio.write_out("Speed: x" + std.text.fmt_f32_fixed(ENEMY_BASE_SPEED.to_f32() / state.enemy.speed_ns.to_f32(), 2) + "\n")?
+    std.sys.Stdio.write_out("Msg: " + state.message + "\n")?
+    std.sys.Stdio.write_out("Controls: wasd=move, WASD=sprint, f=flashlight, h=help\n")?
+    std.sys.Stdio.write_out("+" + std.text.repeat("-", view_w.to_u64()) + "+\n")?
+    
+    for dy in 0..view_h {
+        let y = start_y + dy
+        if y >= floor.height.to_i16() { break }
+        
+        std.sys.Stdio.write_out("|")?
+        for dx in 0..view_w {
+            let x = start_x + dx
+            if x >= floor.width.to_i16() { break }
+            
+            let in_light = !flashlight_on || 
+                ((x - px).abs() <= flash_range && (y - py).abs() <= flash_range)
+            
+            let cell = if !in_light {
+                ' '
+            } else if x == px && y == py && floor_idx == state.player.pos.floor {
+                '@'
+            } else if x == ex && y == ey && efloor == floor_idx {
+                'X'
+            } else {
+                match FloorMap.get(floor, x, y) {
+                    CellType.Wall => '#',
+                    CellType.Key => '*',
+                    CellType.Exit => 'O',
+                    CellType.Empty => '.',
+                }
+            }
+            
+            std.sys.Stdio.write_out(cell.to_str())?
+        }
+        std.sys.Stdio.write_out("|\n")?
+    }
+    
+    std.sys.Stdio.write_out("+" + std.text.repeat("-", view_w.to_u64()) + "+\n")?
+    
+    if state.show_help {
+        print_help()
+    }
+}
+
+fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("\n=== HOW TO PLAY ===\n")?
+    std.sys.Stdio.write_out("Movement: wasd keys\n")?
+    std.sys.Stdio.write_out("Sprint: WASD (uppercase)\n")?
+    std.sys.Stdio.write_out("Flashlight: f\n")?
+    std.sys.Stdio.write_out("Help: h\n")?
+    std.sys.Stdio.write_out("Quit: q\n")?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("Goal: Collect 3 keys (*) and reach exit (O) on floor 2\n")?
+    std.sys.Stdio.write_out("Stairs: Center of map to move between floors\n")?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("Enemy: Ali (X) chases you, speeds up +25% every 15s\n")?
+    std.sys.Stdio.write_out("Flashlight: Reveals area around you (range 5)\n")?
+    std.sys.Stdio.write_out("Stamina: Regenerates, drains when sprinting\n")?
+    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("Status:\n")?
+    std.sys.Stdio.write_out("  SAFE - Ali far away\n")?
+    std.sys.Stdio.write_out("  SUSPICIOUS - Ali heard you\n")?
+    std.sys.Stdio.write_out("  CHASING! - Run!\n")?
+}
+
+fn print_game_over(state: GameState) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("\x1b[2J\x1b[H")?
+    if state.win {
+        std.sys.Stdio.write_out("=== YOU WIN! ===\n")?
+        std.sys.Stdio.write_out("You escaped Ali's dark palace!\n")?
+    } else {
+        std.sys.Stdio.write_out("=== GAME OVER ===\n")?
+        std.sys.Stdio.write_out("Ali caught you...\n")?
+        std.sys.Stdio.write_out("Listen for footsteps - sound gets louder as he approaches.\n")?
+    }
+    let time_sec = state.current_time_ns / 1_000_000_000
+    let minutes = time_sec / 60
+    let seconds = time_sec % 60
+    let seconds_str = if seconds < 10 { "0" + seconds.to_str() } else { seconds.to_str() }
+    std.sys.Stdio.write_out("Keys: " + state.player.keys_collected.to_str() + " / " + NUM_KEYS.to_str() + "\n")?
+    std.sys.Stdio.write_out("Time: " + minutes.to_str() + ":" + seconds_str + "\n")?
+    std.sys.Stdio.write_out("Floor: " + (state.player.pos.floor + 1).to_str() + "\n")?
+}

@@ -1,0 +1,95 @@
+name: Build escali_game (Windows x64)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 30
+    
+    env:
+      BLOOD_VERSION: "0.0.27"
+      
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Install LLVM/Clang
+        uses: KyleMayes/install-llvm-action@v1
+        with:
+          version: "18"
+          directory: ${{ runner.temp }}/llvm
+      
+      - name: Add LLVM to PATH
+        run: |
+          echo "${{ runner.temp }}/llvm/bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 | iex
+          $env:Path = "$env:LOCALAPPDATA\Programs\Blood\bin;" + $env:Path
+          blood --version
+      
+      - name: Setup Blood cache
+        run: |
+          $env:Path = "$env:LOCALAPPDATA\Programs\Blood\bin;" + $env:Path
+          blood pkg lock
+      
+      - name: Build release binary
+        shell: pwsh
+        run: |
+          $env:Path = "$env:LOCALAPPDATA\Programs\Blood\bin;" + $env:Path
+          blood build --release -o escali_game.exe
+      
+      - name: Test binary
+        run: |
+          ./escali_game.exe --help || true
+      
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: escali_game-windows-x64
+          path: escali_game.exe
+          retention-days: 30
+
+  # Also test on Linux for cross-platform verification
+  test-linux:
+    name: Test on Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 libssl-dev
+      
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh | sh
+          export PATH="$HOME/.local/blood/bin:$PATH"
+          blood --version
+      
+      - name: Build and test
+        run: |
+          export PATH="$HOME/.local/blood/bin:$PATH"
+          blood pkg lock
+          blood test
+          blood build --release -o escali_game_linux
+      
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: escali_game-linux-x64
+          path: escali_game_linux
+          retention-days: 30
